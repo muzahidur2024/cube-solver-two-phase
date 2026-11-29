@@ -1,517 +1,83 @@
-// Two-phase Rubik's cube solver (Kociemba's algorithm), searching six views of each cube (three axes, cube and
-// inverse) for short solutions. All search is bounded by node counts, never by the clock, so every run is identical.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-
-const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const FACES = 'URFDLB';
-const NODE_BUDGET = 22_000_000; // total search nodes over the whole set
-const STOP_AT = 14; // a solution this short scores full marks whatever the par
-const FIRST_SHARE = 0.5; // of the budget spread evenly over the cubes before the longest answers get the rest
-const ROUNDS = 100; // slices of the budget handed out after the first pass
-// Which unfinished cube gets the next slice: the longest answer, then the one that has had the least work.
-const priority = (t) => t.best * 1e12 - t.spent;
-
-// ---------- facelet geometry (independent of the cubie tables; used for rotations and verification) ----------
-// x to R, y to U, z to F. Facelet k = 9*face + 3*row + col.
-const NORMAL = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
-function faceletPos(k) {
-  const f = (k / 9) | 0, r = ((k % 9) / 3) | 0, c = k % 3;
-  switch (f) {
-    case 0: return [c - 1, 1, r - 1];
-    case 1: return [1, 1 - r, 1 - c];
-    case 2: return [c - 1, 1 - r, 1];
-    case 3: return [c - 1, -1, 1 - r];
-    case 4: return [-1, 1 - r, c - 1];
-    default: return [1 - c, 1 - r, -1];
-  }
-}
-const keyOf = (p, n) => p.join(',') + '|' + n.join(',');
-const FKEY = new Map();
-for (let k = 0; k < 54; k++) FKEY.set(keyOf(faceletPos(k), NORMAL[(k / 9) | 0]), k);
-const faceOfNormal = (n) => NORMAL.findIndex((v) => v[0] === n[0] && v[1] === n[1] && v[2] === n[2]);
-// A rotation as a function on vectors -> the facelet permutation it induces (dest[k] = where facelet k goes).
-function faceletMap(rot) {
-  const dest = new Int32Array(54);
-  for (let k = 0; k < 54; k++) dest[k] = FKEY.get(keyOf(rot(faceletPos(k)), rot(NORMAL[(k / 9) | 0])));
-  return dest;
-}
-// Clockwise quarter turn of a face seen from outside: -90 degrees about its outward normal, its layer only.
-const TURN = [];
-for (let f = 0; f < 6; f++) {
-  const a = NORMAL[f];
-  const rot = (v) => {
-    const d = a[0] * v[0] + a[1] * v[1] + a[2] * v[2];
-    const cx = a[1] * v[2] - a[2] * v[1], cy = a[2] * v[0] - a[0] * v[2], cz = a[0] * v[1] - a[1] * v[0];
-    return [-cx + a[0] * d, -cy + a[1] * d, -cz + a[2] * d];
-  };
-  const dest = new Int32Array(54);
-  for (let k = 0; k < 54; k++) {
-    const p = faceletPos(k), n = NORMAL[(k / 9) | 0];
-    const onLayer = p[0] * a[0] + p[1] * a[1] + p[2] * a[2] === 1;
-    dest[k] = onLayer ? FKEY.get(keyOf(rot(p), rot(n))) : k;
-  }
-  TURN.push(dest);
-}
-function faceletApply(s, moves) {
-  let a = s.split('');
-  for (const m of moves) {
-    const f = (m / 3) | 0, q = (m % 3) + 1;
-    for (let t = 0; t < q; t++) {
-      const b = new Array(54);
-      for (let k = 0; k < 54; k++) b[TURN[f][k]] = a[k];
-      a = b;
-    }
-  }
-  return a.join('');
-}
-const SOLVED_FACELETS = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
-// Whole-cube rotation about the URF-DBL diagonal taking U to R, R to F, F to U.
-const ROT = (v) => [v[1], v[2], v[0]];
-const ROT_DEST = faceletMap(ROT);
-const ROT_FACE = NORMAL.map((n) => faceOfNormal(ROT(n))); // face f's centre moves to face ROT_FACE[f]
-function rotateFacelets(s) {
-  const b = new Array(54);
-  for (let k = 0; k < 54; k++) b[ROT_DEST[k]] = FACES[ROT_FACE[FACES.indexOf(s[k])]];
-  return b.join('');
-}
-
-// ---------- cubie level ----------
-const CORNER_FACELET = [[8, 9, 20], [6, 18, 38], [0, 36, 47], [2, 45, 11], [29, 26, 15], [27, 44, 24], [33, 53, 42], [35, 17, 51]];
-const EDGE_FACELET = [[5, 10], [7, 19], [3, 37], [1, 46], [32, 16], [28, 25], [30, 43], [34, 52], [23, 12], [21, 41], [50, 39], [48, 14]];
-const CORNER_COLOR = ['URF', 'UFL', 'ULB', 'UBR', 'DFR', 'DLF', 'DBL', 'DRB'];
-const EDGE_COLOR = ['UR', 'UF', 'UL', 'UB', 'DR', 'DF', 'DL', 'DB', 'FR', 'FL', 'BL', 'BR'];
-// cubie: Int8Array(40) = cp[0..7], co[8..15], ep[16..27], eo[28..39]
-function fromFacelets(s) {
-  const c = new Int8Array(40);
-  for (let i = 0; i < 8; i++) {
-    let o = 0;
-    while (s[CORNER_FACELET[i][o]] !== 'U' && s[CORNER_FACELET[i][o]] !== 'D') o++;
-    const c1 = s[CORNER_FACELET[i][(o + 1) % 3]], c2 = s[CORNER_FACELET[i][(o + 2) % 3]];
-    const j = CORNER_COLOR.findIndex((n) => n[1] === c1 && n[2] === c2);
-    c[i] = j; c[8 + i] = o;
-  }
-  for (let i = 0; i < 12; i++) {
-    const a = s[EDGE_FACELET[i][0]], b = s[EDGE_FACELET[i][1]];
-    const j = EDGE_COLOR.findIndex((n) => (n[0] === a && n[1] === b) || (n[0] === b && n[1] === a));
-    c[16 + i] = j; c[28 + i] = EDGE_COLOR[j][0] === a ? 0 : 1;
-  }
-  return c;
-}
-function toFacelets(c) {
-  const s = SOLVED_FACELETS.split('');
-  for (let i = 0; i < 8; i++) for (let k = 0; k < 3; k++) s[CORNER_FACELET[i][(k + c[8 + i]) % 3]] = CORNER_COLOR[c[i]][k];
-  for (let i = 0; i < 12; i++) for (let k = 0; k < 2; k++) s[EDGE_FACELET[i][(k + c[28 + i]) % 2]] = EDGE_COLOR[c[16 + i]][k];
-  return s.join('');
-}
-function mul(a, b) {
-  const c = new Int8Array(40);
-  for (let i = 0; i < 8; i++) { c[i] = a[b[i]]; c[8 + i] = (a[8 + b[i]] + b[8 + i]) % 3; }
-  for (let i = 0; i < 12; i++) { c[16 + i] = a[16 + b[16 + i]]; c[28 + i] = (a[28 + b[16 + i]] + b[28 + i]) & 1; }
-  return c;
-}
-function inverse(a) {
-  const c = new Int8Array(40);
-  for (let i = 0; i < 8; i++) { c[a[i]] = i; c[8 + a[i]] = (3 - a[8 + i]) % 3; }
-  for (let i = 0; i < 12; i++) { c[16 + a[16 + i]] = i; c[28 + a[16 + i]] = a[28 + i]; }
-  return c;
-}
-// The 18 move cubies, derived from the facelet turns (so both levels agree by construction).
-const MOVE = [];
-for (let m = 0; m < 18; m++) MOVE.push(fromFacelets(faceletApply(SOLVED_FACELETS, [m])));
-
-// ---------- coordinates ----------
-const twistOf = (c) => { let t = 0; for (let i = 0; i < 7; i++) t = t * 3 + c[8 + i]; return t; };
-const flipOf = (c) => { let t = 0; for (let i = 0; i < 11; i++) t = t * 2 + c[28 + i]; return t; };
-const BINOM = [];
-for (let n = 0; n < 13; n++) { BINOM.push([]); for (let k = 0; k < 13; k++) BINOM[n].push(k === 0 ? 1 : n === 0 ? 0 : BINOM[n - 1][k - 1] + BINOM[n - 1][k]); }
-const sliceOf = (c) => { let a = 0, x = 0; for (let j = 11; j >= 0; j--) if (c[16 + j] >= 8) { a += BINOM[11 - j][x + 1]; x++; } return a; };
-function permIndex(c, off, n, base) {
-  let idx = 0;
-  for (let i = 0; i < n; i++) {
-    let k = 0;
-    for (let j = i + 1; j < n; j++) if (c[off + j] < c[off + i]) k++;
-    idx = idx * (n - i) + k;
-  }
-  return idx;
-}
-const cpermOf = (c) => permIndex(c, 0, 8);
-const epermOf = (c) => permIndex(c, 16, 8);
-const spermOf = (c) => permIndex(c, 24, 4);
-
-const FACE_OF = new Int32Array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5]);
-const P2MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
-// Move table by exploring the coordinate space from the solved cube, keeping one representative cubie per value.
-function moveTable(size, coord, moves) {
-  const nm = moves.length;
-  const t = new Int32Array(size * nm).fill(-1);
-  const rep = new Array(size);
-  rep[0] = new Int8Array(MOVE[0].length); for (let i = 0; i < 8; i++) rep[0][i] = i; for (let i = 0; i < 12; i++) rep[0][16 + i] = i;
-  const queue = [0];
-  for (let h = 0; h < queue.length; h++) {
-    const x = queue[h];
-    for (let k = 0; k < nm; k++) {
-      const n = mul(rep[x], MOVE[moves[k]]);
-      const y = coord(n);
-      t[x * nm + k] = y;
-      if (rep[y] === undefined) { rep[y] = n; queue.push(y); }
-    }
-  }
-  return t;
-}
-const ALL = Array.from({ length: 18 }, (_, i) => i);
-const TWM = moveTable(2187, twistOf, ALL);
-const FLM = moveTable(2048, flipOf, ALL);
-const SLM = moveTable(495, sliceOf, ALL);
-const CPM = moveTable(40320, cpermOf, ALL);
-const EPM = moveTable(40320, epermOf, P2MOVES);
-const SPM = moveTable(24, spermOf, P2MOVES);
-
-// Pruning table over a product coordinate a*nb+b, by breadth-first layers.
-function pruneTable(na, nb, ma, mb, nm) {
-  const size = na * nb, t = new Uint8Array(size).fill(255);
-  t[0] = 0;
-  let filled = 1, d = 0;
-  while (filled < size) {
-    let changed = 0;
-    for (let i = 0; i < size; i++) {
-      if (t[i] !== d) continue;
-      const a = (i / nb) | 0, b = i - a * nb;
-      for (let m = 0; m < nm; m++) {
-        const j = ma[a * nm + m] * nb + mb[b * nm + m];
-        if (t[j] === 255) { t[j] = d + 1; changed++; }
-      }
-    }
-    if (changed === 0) break;
-    filled += changed; d++;
-  }
-  return t;
-}
-const PTS = pruneTable(495, 2187, SLM, TWM, 18); // slice*2187 + twist
-const PES = pruneTable(40320, 24, EPM, SPM, 10); // eperm*24 + sperm
-function p2Cols(tab) { // the 18-move cperm table restricted to the phase-2 moves
-  const t = new Int32Array(40320 * 10);
-  for (let i = 0; i < 40320; i++) for (let k = 0; k < 10; k++) t[i * 10 + k] = tab[i * 18 + P2MOVES[k]];
-  return t;
-}
-const CPM2 = p2Cols(CPM);
-const PCS = pruneTable(40320, 24, CPM2, SPM, 10); // cperm*24 + sperm
-const EPERM_OF_MOVE = MOVE.map((mv) => mv.slice(16, 28)); // edge position permutation of each move
-// ---------- the 16 symmetries that keep the UD axis, and a phase-1 table reduced by them ----------
-// Each symmetry is a signed permutation matrix fixing the y axis (reflections included); conjugating a cube by one
-// keeps phase-1 distance, so one table entry serves a whole class of (flip, slice) values.
-const SYMS = [];
-for (const sy of [1, -1]) for (const sw of [0, 1]) for (const sx of [1, -1]) for (const sz of [1, -1])
-  SYMS.push((v) => (sw ? [sx * v[2], sy * v[1], sz * v[0]] : [sx * v[0], sy * v[1], sz * v[2]]));
-const SYM_INV = SYMS.map((g) => SYMS.findIndex((h) => [[1, 0, 0], [0, 1, 0], [0, 0, 1]].every((e) => h(g(e)).join() === e.join())));
-function conjFacelets(s, dest, faceMap) {
-  const b = new Array(54);
-  for (let k = 0; k < 54; k++) b[dest[k]] = FACES[faceMap[FACES.indexOf(s[k])]];
-  return b.join('');
-}
-const SYM_DEST = SYMS.map((g) => faceletMap(g));
-const SYM_FACE = SYMS.map((g) => NORMAL.map((n) => faceOfNormal(g(n))));
-// Edge-level action of each symmetry: piece at position i goes to POS[i] as piece PIECE[p], flipped by FLIP bits.
-const SYM_EDGE = SYMS.map((g, s) => {
-  const dest = SYM_DEST[s], fm = SYM_FACE[s];
-  const pos = [], posSwap = [], piece = [], pieceSwap = [];
-  for (let i = 0; i < 12; i++) {
-    const a = dest[EDGE_FACELET[i][0]];
-    const j = EDGE_FACELET.findIndex((e) => e[0] === a || e[1] === a);
-    pos.push(j); posSwap.push(EDGE_FACELET[j][0] === a ? 0 : 1);
-    const c0 = FACES[fm[FACES.indexOf(EDGE_COLOR[i][0])]], c1 = FACES[fm[FACES.indexOf(EDGE_COLOR[i][1])]];
-    const q = EDGE_COLOR.findIndex((n) => (n[0] === c0 && n[1] === c1) || (n[0] === c1 && n[1] === c0));
-    piece.push(q); pieceSwap.push(EDGE_COLOR[q][0] === c0 ? 0 : 1);
-  }
-  return { pos, posSwap, piece, pieceSwap };
-});
-function conjEdges(c, s) { // c: cubie Int8Array(40); returns a new cubie with only the edges conjugated
-  const t = SYM_EDGE[s], o = new Int8Array(40);
-  for (let i = 0; i < 12; i++) {
-    const j = t.pos[i], p = c[16 + i];
-    o[16 + j] = t.piece[p]; o[28 + j] = c[28 + i] ^ t.posSwap[i] ^ t.pieceSwap[p];
-  }
-  return o;
-}
-const SLICE_POS = new Array(495);
-for (let a = 0; a < 12; a++) for (let b = a + 1; b < 12; b++) for (let c = b + 1; c < 12; c++) for (let d = c + 1; d < 12; d++) {
-  const e = new Int8Array(40); let u = 0, k = 8;
-  for (let i = 0; i < 12; i++) e[16 + i] = i === a || i === b || i === c || i === d ? k++ : u++;
-  SLICE_POS[sliceOf(e)] = [a, b, c, d];
-}
-function fsCubie(raw) { // a cubie with this flip and slice
-  const fl = raw & 2047, sl = raw >> 11, e = new Int8Array(40), P = SLICE_POS[sl];
-  let u = 0, k = 8, par = 0;
-  for (let i = 0; i < 12; i++) e[16 + i] = P.includes(i) ? k++ : u++;
-  for (let i = 10; i >= 0; i--) { e[28 + i] = (fl >> (10 - i)) & 1; par ^= e[28 + i]; }
-  e[39] = par;
-  return e;
-}
-const NFS = 495 * 2048;
-const FSCLS = new Int32Array(NFS).fill(-1); // class << 4 | the symmetry taking this value to its class's representative
-const FSREP = [], FSSTAB = [];
-for (let r = 0; r < NFS; r++) {
-  if (FSCLS[r] !== -1) continue;
-  const c = FSREP.length, cub = fsCubie(r);
-  FSREP.push(r); let stab = 0;
-  for (let s = 0; s < 16; s++) {
-    const o = conjEdges(cub, s), y = sliceOf(o) * 2048 + flipOf(o);
-    if (y === r) stab |= 1 << s;
-    if (FSCLS[y] === -1) FSCLS[y] = (c << 4) | SYM_INV[s];
-  }
-  FSSTAB.push(stab);
-}
-const NCLS = FSREP.length;
-{ // fold the flip-slice distance into the top byte, a cheap first test before the big table
-  const PFS = pruneTable(495, 2048, SLM, FLM, 18);
-  for (let i = 0; i < NFS; i++) FSCLS[i] |= PFS[i] << 24;
-}
-const TWC = new Int32Array(16 * 2187); // twist conjugated by each symmetry
-for (let t = 0; t < 2187; t++) {
-  const c = new Int8Array(40); let x = t, sum = 0;
-  for (let i = 0; i < 8; i++) c[i] = i;
-  for (let i = 0; i < 12; i++) c[16 + i] = i;
-  for (let i = 6; i >= 0; i--) { c[8 + i] = x % 3; sum += x % 3; x = (x / 3) | 0; }
-  c[15] = (3 - (sum % 3)) % 3;
-  const f = toFacelets(c);
-  for (let s = 0; s < 16; s++) TWC[s * 2187 + t] = twistOf(fromFacelets(conjFacelets(f, SYM_DEST[s], SYM_FACE[s])));
-}
-// Exact phase-1 distance up to P1DEPTH by breadth-first search over (class, twist), class by class so the writes stay
-// in a few cache-resident blocks; anything unreached is deeper.
-const P1DEPTH = 9;
-const P1 = new Uint8Array(NCLS * 2187).fill(255);
-{
-  const T0 = Date.now();
-  const CLSM = new Int32Array(NCLS * 18);
-  for (let c = 0; c < NCLS; c++) {
-    const r = FSREP[c], fl = r & 2047, sl = r >> 11;
-    for (let m = 0; m < 18; m++) CLSM[c * 18 + m] = FSCLS[SLM[sl * 18 + m] * 2048 + FLM[fl * 18 + m]] & 0xffffff;
-  }
-  const TWMS = new Uint16Array(16 * 2187 * 18);
-  for (let s = 0; s < 16; s++) for (let t = 0; t < 2187; t++) for (let m = 0; m < 18; m++) TWMS[(s * 2187 + t) * 18 + m] = TWC[s * 2187 + TWM[t * 18 + m]];
-  const STABC = []; for (let c = 0; c < NCLS; c++) if (FSSTAB[c] !== 1) STABC.push(c);
-  P1[0] = 0;
-  for (let d = 0; d < P1DEPTH; d++) {
-    for (let c = 0; c < NCLS; c++) {
-      const base = c * 2187, c18 = c * 18;
-      for (let tw = 0; tw < 2187; tw++) {
-        if (P1[base + tw] !== d) continue;
-        for (let m = 0; m < 18; m++) {
-          const cs = CLSM[c18 + m];
-          const j = (cs >> 4) * 2187 + TWMS[((cs & 15) * 2187 + tw) * 18 + m];
-          if (P1[j] === 255) P1[j] = d + 1;
-        }
-      }
-    }
-    for (const c of STABC) {
-      const st = FSSTAB[c], base = c * 2187;
-      for (let tw = 0; tw < 2187; tw++) {
-        if (P1[base + tw] !== d + 1) continue;
-        for (let s = 1; s < 16; s++) if (st & (1 << s)) { const j = base + TWC[s * 2187 + tw]; if (P1[j] === 255) P1[j] = d + 1; }
-      }
-    }
-  }
-  for (let i = 0; i < P1.length; i++) if (P1[i] === 255) P1[i] = P1DEPTH + 1;
-}
-
-// ---------- search ----------
-const OTHER_AXES_BELOW = P1DEPTH + 1; // the other axes can prune only while what is left is under their table's cap
-// A move of a view, as seen by the same cube turned once (axis A) or twice (axis B) more about the URF corner.
-const MOVE_A = Array.from({ length: 18 }, (_, m) => ROT_FACE[(m / 3) | 0] * 3 + (m % 3));
-const MOVE_B = MOVE_A.map((m) => MOVE_A[m]);
-let nodes = 0, cap = 0, aborted = false;
-let best = 0, bestMoves = null;
-let path = new Int32Array(40);
-let curEp = null; // the view's initial edge permutation (12)
-const ep = new Int8Array(12), ep2 = new Int8Array(12);
-
-function h1(tw, fl, sl) {
-  const cs = FSCLS[sl * 2048 + fl];
-  return P1[((cs >> 4) & 0xfffff) * 2187 + TWC[(cs & 15) * 2187 + tw]];
-}
-// Phase 1 as an explicit-stack depth-first search of exactly d1 moves, so a task can pause on the node budget and
-// later carry on from the very node it stopped at. Returns true when it paused.
-function phase1(st, d1) {
-  const TW = st.tw, FL = st.fl, SL = st.sl, CP = st.cp, MI = st.mi, LF = st.lf;
-  const TA = st.ta, FA = st.fa, SA = st.sa, TB = st.tb, FB = st.fb, SB = st.sb;
-  let k = st.k;
-  while (k >= 0) {
-    if (++nodes > cap) { aborted = true; st.k = k; return true; }
-    if (k === d1) { // a phase-1 solution
-      const m = k > 0 ? path[k - 1] : -1, f = (m / 3) | 0;
-      if (k === 0 || (m % 3 !== 1 && f !== 0 && f !== 3)) {
-        if (phase2start(CP[k], k, LF[k])) { st.k = k; return true; }
-      }
-      k--; continue;
-    }
-    const tw = TW[k], fl = FL[k], sl = SL[k], lastF = LF[k], togo = d1 - k;
-    const tw18 = tw * 18, fl18 = fl * 18, sl18 = sl * 18;
-    let m = MI[k], found = -1;
-    for (; m < 18; m++) {
-      const f = FACE_OF[m];
-      if (f === lastF || f === lastF - 3) { m += 2; continue; }
-      const ntw = TWM[tw18 + m], nsl = SLM[sl18 + m];
-      if (PTS[nsl * 2187 + ntw] >= togo) continue;
-      const nfl = FLM[fl18 + m], cs = FSCLS[nsl * 2048 + nfl];
-      if (cs >>> 24 >= togo || P1[((cs >> 4) & 0xfffff) * 2187 + TWC[(cs & 15) * 2187 + ntw]] >= togo) continue;
-      // The whole solution must also fit: the other two axes' phase-1 distances bound what is left of it.
-      const rest = best - 2 - k;
-      let ata = 0, afa = 0, asa = 0, atb = 0, afb = 0, asb = 0;
-      if (rest < OTHER_AXES_BELOW) {
-        const ma = MOVE_A[m];
-        ata = TWM[TA[k] * 18 + ma]; asa = SLM[SA[k] * 18 + ma]; afa = FLM[FA[k] * 18 + ma];
-        const ca = FSCLS[asa * 2048 + afa];
-        if (ca >>> 24 > rest || P1[((ca >> 4) & 0xfffff) * 2187 + TWC[(ca & 15) * 2187 + ata]] > rest) continue;
-        const mb = MOVE_B[m];
-        atb = TWM[TB[k] * 18 + mb]; asb = SLM[SB[k] * 18 + mb]; afb = FLM[FB[k] * 18 + mb];
-        const cb = FSCLS[asb * 2048 + afb];
-        if (cb >>> 24 > rest || P1[((cb >> 4) & 0xfffff) * 2187 + TWC[(cb & 15) * 2187 + atb]] > rest) continue;
-      } else {
-        const ma = MOVE_A[m], mb = MOVE_B[m];
-        ata = TWM[TA[k] * 18 + ma]; asa = SLM[SA[k] * 18 + ma]; afa = FLM[FA[k] * 18 + ma];
-        atb = TWM[TB[k] * 18 + mb]; asb = SLM[SB[k] * 18 + mb]; afb = FLM[FB[k] * 18 + mb];
-      }
-      found = m;
-      TW[k + 1] = ntw; FL[k + 1] = nfl; SL[k + 1] = nsl;
-      TA[k + 1] = ata; FA[k + 1] = afa; SA[k + 1] = asa; TB[k + 1] = atb; FB[k + 1] = afb; SB[k + 1] = asb;
-      break;
-    }
-    if (found < 0) { k--; continue; }
-    MI[k] = found + 1; path[k] = found;
-    CP[k + 1] = CPM[CP[k] * 18 + found]; LF[k + 1] = FACE_OF[found]; MI[k + 1] = 0;
-    k++;
-  }
-  st.k = -1;
-  return false;
-}
-function phase2start(cp, depth, lastF) {
-  let limit = best - 1 - depth; if (limit > 13) limit = 13;
-  if (limit < 0) return false;
-  for (let i = 0; i < 12; i++) ep[i] = curEp[i];
-  for (let d = 0; d < depth; d++) {
-    const p = EPERM_OF_MOVE[path[d]];
-    for (let i = 0; i < 12; i++) ep2[i] = ep[p[i]];
-    for (let i = 0; i < 12; i++) ep[i] = ep2[i];
-  }
-  const e = permIndex(ep, 0, 8), s = permIndex(ep, 8, 4);
-  let h = PCS[cp * 24 + s]; const h2 = PES[e * 24 + s]; if (h2 > h) h = h2;
-  for (let d2 = h; d2 <= limit; d2++) {
-    if (phase2(cp, e, s, d2, lastF, depth)) {
-      if (aborted) return true;
-      best = depth + d2; bestMoves = Array.from(path.subarray(0, best));
-      return false;
-    }
-    if (aborted) return true;
-  }
-  return false;
-}
-function phase2(cp, e, s, togo, lastF, depth) {
-  if (++nodes > cap) { aborted = true; return true; }
-  if (togo === 0) return true; // the pruning tables say solved
-  for (let k = 0; k < 10; k++) {
-    const m = P2MOVES[k], f = (m / 3) | 0;
-    if (f === lastF || f === lastF - 3) continue;
-    const ncp = CPM2[cp * 10 + k], ne = EPM[e * 10 + k], ns = SPM[s * 10 + k];
-    let h = PCS[ncp * 24 + ns]; const h2 = PES[ne * 24 + ns]; if (h2 > h) h = h2;
-    if (h > togo - 1) continue;
-    path[depth] = m;
-    if (phase2(ncp, ne, ns, togo - 1, f, depth + 1)) return true;
-  }
-  return false;
-}
-
-// The views of a cube: an optional pre-move t (search t*X, then append t), rotation r (0..2), and the inverse.
-const PRE = [-1];
-function views(facelets) {
-  const out = [], x = fromFacelets(facelets);
-  for (const pre of PRE) {
-    let s = pre < 0 ? facelets : toFacelets(mul(MOVE[pre], x));
-    for (let r = 0; r < 3; r++) {
-      const c = fromFacelets(s);
-      out.push({ pre, r, inv: false, c }, { pre, r, inv: true, c: inverse(c) });
-      s = rotateFacelets(s);
-    }
-  }
-  return out;
-}
-const invMove = (m) => m - (m % 3) + (2 - (m % 3));
-// Map a solution of a view back to moves on the original cube.
-function unview(v, moves) {
-  let ms = v.inv ? moves.slice().reverse().map(invMove) : moves.slice();
-  for (let t = 0; t < v.r; t++) ms = ms.map((m) => ROT_FACE.indexOf((m / 3) | 0) * 3 + (m % 3));
-  if (v.pre >= 0) ms.push(v.pre);
-  return simplify(ms);
-}
-// Merge turns of one face that meet (across a turn of the opposite face, which commutes with them).
-function simplify(ms) {
-  const out = [];
-  for (const m of ms) {
-    const f = (m / 3) | 0, q = (m % 3) + 1;
-    let at = out.length - 1;
-    if (at >= 0 && ((out[at] / 3) | 0) !== f && ((out[at] / 3) | 0) % 3 === f % 3) at--;
-    if (at >= 0 && ((out[at] / 3) | 0) === f) {
-      const r = (((out[at] % 3) + 1 + q) % 4);
-      if (r === 0) out.splice(at, 1); else out[at] = f * 3 + r - 1;
-    } else out.push(m);
-  }
-  return out;
-}
-
-// A cube's search, resumable: it remembers the phase-1 depth and view it was in, and carries on from there.
-function newTask(facelets) {
-  const vs = views(facelets).map((v) => {
-    const fa = rotateFacelets(toFacelets(v.c)), a = fromFacelets(fa), b = fromFacelets(rotateFacelets(fa));
-    return { ...v, extra: v.pre < 0 ? 0 : 1, tw: twistOf(v.c), fl: flipOf(v.c), sl: sliceOf(v.c), cp: cpermOf(v.c), ep: v.c.slice(16, 28),
-      ta: twistOf(a), fa: flipOf(a), sa: sliceOf(a), tb: twistOf(b), fb: flipOf(b), sb: sliceOf(b) };
-  });
-  const A = () => new Int32Array(32);
-  const st = { k: -1, tw: A(), fl: A(), sl: A(), cp: A(), mi: A(), lf: A(), ta: A(), fa: A(), sa: A(), tb: A(), fb: A(), sb: A() };
-  return { facelets, vs, d1: 0, vi: 0, best: 23, result: null, done: false, spent: 0, st, open: false, path: new Int32Array(40) };
-}
-function run(t, budget) {
-  if (t.done) return;
-  nodes = 0; cap = budget; aborted = false; path = t.path;
-  for (; t.d1 < t.best; t.d1++, t.vi = 0) {
-    for (; t.vi < t.vs.length; t.vi++) {
-      const v = t.vs[t.vi], st = t.st;
-      best = t.best - v.extra;
-      if (t.d1 >= best || h1(v.tw, v.fl, v.sl) > t.d1) continue;
-      curEp = v.ep;
-      if (!t.open) { st.k = 0; st.tw[0] = v.tw; st.fl[0] = v.fl; st.sl[0] = v.sl; st.cp[0] = v.cp; st.mi[0] = 0; st.lf[0] = -1; st.ta[0] = v.ta; st.fa[0] = v.fa; st.sa[0] = v.sa; st.tb[0] = v.tb; st.fb[0] = v.fb; st.sb[0] = v.sb; t.open = true; }
-      const before = best;
-      const paused = phase1(st, t.d1);
-      if (best < before) {
-        const ms = unview(v, bestMoves);
-        // never trust an answer that does not replay
-        if (ms.length < t.best && faceletApply(t.facelets, ms) === SOLVED_FACELETS) { t.result = ms; t.best = ms.length; }
-      }
-      if (paused) { t.spent += nodes; return; }
-      t.open = false;
-      if (t.best <= STOP_AT) { t.done = true; t.spent += nodes; return; }
-    }
-  }
-  t.done = true; t.spent += nodes;
-}
-
-const fmt = (ms) => ms.map((m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3]).join(' ');
-const ids = readdirSync(IN).sort();
-const tasks = ids.map((id) => newTask(readFileSync(join(IN, id, 'cube.txt'), 'utf8').trim()));
-const n = Math.max(1, tasks.length);
-// Pass 1: an even share each. Then rounds: each round gives a slice to the cube with the longest answer.
-const FIRST = Math.floor((NODE_BUDGET * FIRST_SHARE) / n);
-for (const t of tasks) run(t, FIRST);
-let left = NODE_BUDGET - FIRST * n;
-const SLICE = Math.floor(NODE_BUDGET / ROUNDS);
-while (left >= SLICE) {
-  let pick = null;
-  for (const t of tasks) if (!t.done && (pick === null || priority(t) > priority(pick))) pick = t;
-  if (pick === null) break;
-  run(pick, SLICE);
-  left -= SLICE;
-}
-for (const t of tasks) if (t.result === null) { t.best = 40; t.done = false; run(t, 50_000_000); } // must answer
-tasks.forEach((t, i) => {
-  mkdirSync(join(OUT, ids[i]), { recursive: true });
-  writeFileSync(join(OUT, ids[i], 'solution.txt'), (t.result ? fmt(t.result) : '') + '\n');
-});
+import{mkdirSync,readdirSync,readFileSync,writeFileSync}from'node:fs';import{join}from'node:path';const c2=process.env.MAKEFUN_INPUT_DIR??'/input';const cg=process.env.MAKEFUN_OUTPUT_DIR??'/output';const v='URFDLB';const B=34_000_000;const bk=14;const aI=0.5;const bz=100;const ax=(e)=>e.k*1e12-e.at;const z=[[0,1,0],[1,0,0],[0,0,1],[0,-1,0],[-1,0,0],[0,0,-1]];function E(c){const au=(c/9)|0,ap=((c%9)/3)|0,d=c%3;switch(au){case 0:return[d-1,1,ap-1];case 1:return[1,1-ap,1-d];case 2:return[d-1,1-ap,1];case 3:return[d-1,-1,1-ap];case 4:return[-1,1-ap,d-1];default:return[1-d,1-ap,-1];}}
+const aQ=(bA,p)=>bA.join(',')+'|'+p.join(',');const a5=new Map();for(let c=0;c<54;c++)a5.set(aQ(E(c),z[(c/9)|0]),c);const M=(p)=>z.findIndex((q)=>q[0]===p[0]&&q[1]===p[1]&&q[2]===p[2]);function ab(aY){const F=new Int32Array(54);for(let c=0;c<54;c++)F[c]=a5.get(aQ(aY(E(c)),aY(z[(c/9)|0])));return F;}
+const bB=[];for(let au=0;au<6;au++){const r=z[au];const aY=(q)=>{const al=r[0]*q[0]+r[1]*q[1]+r[2]*q[2];const dk=r[1]*q[2]-r[2]*q[1],dl=r[2]*q[0]-r[0]*q[2],dm=r[0]*q[1]-r[1]*q[0];return[-dk+r[0]*al,-dl+r[1]*al,-dm+r[2]*al];};const F=new Int32Array(54);for(let c=0;c<54;c++){const bA=E(c),p=z[(c/9)|0];const bl=bA[0]*r[0]+bA[1]*r[1]+bA[2]*r[2]===1;F[c]=bl?a5.get(aQ(aY(bA),aY(p))):c;}
+bB.push(F);}
+function N(o,G){let r=o.split('');for(const j of G){const au=(j/3)|0,a6=(j%3)+1;for(let e=0;e<a6;e++){const aa=new Array(54);for(let c=0;c<54;c++)aa[bB[au][c]]=r[c];r=aa;}}
+return r.join('');}
+const n='UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';const ch=(q)=>[q[1],q[2],q[0]];const a7=ab(ch);const V=z.map((p)=>M(ch(p)));function s(o){const aa=new Array(54);for(let c=0;c<54;c++)aa[a7[c]]=v[V[v.indexOf(o[c])]];return aa.join('');}
+const f=[[8,9,20],[6,18,38],[0,36,47],[2,45,11],[29,26,15],[27,44,24],[33,53,42],[35,17,51]];const g=[[5,10],[7,19],[3,37],[1,46],[32,16],[28,25],[30,43],[34,52],[23,12],[21,41],[50,39],[48,14]];const O=['URF','UFL','ULB','UBR','DFR','DLF','DBL','DRB'];const i=['UR','UF','UL','UB','DR','DF','DL','DB','FR','FL','BL','BR'];function h(o){const d=new Int8Array(40);for(let a=0;a<8;a++){let P=0;while(o[f[a][P]]!=='U'&&o[f[a][P]]!=='D')P++;const b6=o[f[a][(P+1)%3]],a8=o[f[a][(P+2)%3]];const m=O.findIndex((p)=>p[1]===b6&&p[2]===a8);d[a]=m;d[8+a]=P;}
+for(let a=0;a<12;a++){const r=o[g[a][0]],aa=o[g[a][1]];const m=i.findIndex((p)=>(p[0]===r&&p[1]===aa)||(p[0]===aa&&p[1]===r));d[16+a]=m;d[28+a]=i[m][0]===r?0:1;}
+return d;}
+function H(d){const o=n.split('');for(let a=0;a<8;a++)for(let c=0;c<3;c++)o[f[a][(c+d[8+a])%3]]=O[d[a]][c];for(let a=0;a<12;a++)for(let c=0;c<2;c++)o[g[a][(c+d[28+a])%2]]=i[d[16+a]][c];return o.join('');}
+function ci(r,aa){const d=new Int8Array(40);for(let a=0;a<8;a++){d[a]=r[aa[a]];d[8+a]=(r[8+aa[a]]+aa[8+a])%3;}
+for(let a=0;a<12;a++){d[16+a]=r[16+aa[16+a]];d[28+a]=(r[28+aa[16+a]]+aa[28+a])&1;}
+return d;}
+function bm(r){const d=new Int8Array(40);for(let a=0;a<8;a++){d[r[a]]=a;d[8+r[a]]=(3-r[8+a])%3;}
+for(let a=0;a<12;a++){d[16+r[16+a]]=a;d[28+r[16+a]]=r[28+a];}
+return d;}
+const ay=[];for(let j=0;j<18;j++)ay.push(h(N(n,[j])));const C=(d)=>{let e=0;for(let a=0;a<7;a++)e=e*3+d[8+a];return e;};const Q=(d)=>{let e=0;for(let a=0;a<11;a++)e=e*2+d[28+a];return e;};const ac=[];for(let p=0;p<13;p++){ac.push([]);for(let c=0;c<13;c++)ac[p].push(c===0?1:p===0?0:ac[p-1][c-1]+ac[p-1][c]);}
+const y=(d)=>{let r=0,by=0;for(let m=11;m>=0;m--)if(d[16+m]>=8){r+=ac[11-m][by+1];by++;}return r;};function u(d,cj,p,W){let bC=0;for(let a=0;a<p;a++){let c=0;for(let m=a+1;m<p;m++)if(d[cj+m]<d[cj+a])c++;bC=bC*(p-a)+c;}
+return bC;}
+const aM=(d)=>u(d,0,8);const bn=(d)=>u(d,16,8);const bo=(d)=>u(d,24,4);const aN=new Int32Array([0,0,0,1,1,1,2,2,2,3,3,3,4,4,4,5,5,5]);const T=[0,1,2,9,10,11,4,13,7,16];function l(size,b7,G){const a9=G.length;const e=new Int32Array(size*a9).fill(-1);const aO=new Array(size);aO[0]=new Int8Array(ay[0].length);for(let a=0;a<8;a++)aO[0][a]=a;for(let a=0;a<12;a++)aO[0][16+a]=a;const aR=[0];for(let bp=0;bp<aR.length;bp++){const by=aR[bp];for(let c=0;c<a9;c++){const p=ci(aO[by],ay[G[c]]);const ck=b7(p);e[by*a9+c]=ck;if(aO[ck]===undefined){aO[ck]=p;aR.push(ck);}}}
+return e;}
+const bg=Array.from({length:18},(_,a)=>a);const aZ=l(2187,C,bg);const a0=l(2048,Q,bg);const aP=l(495,y,bg);const cl=l(40320,aM,bg);const cm=l(40320,bn,T);const bD=l(24,bo,T);function w(dn,b8,bE,bF,a9){const size=dn*b8,e=new Uint8Array(size).fill(255);e[0]=0;let a1=1,al=0;while(a1<size){let ag=0;for(let a=0;a<size;a++){if(e[a]!==al)continue;const r=(a/b8)|0,aa=a-r*b8;for(let j=0;j<a9;j++){const m=bE[r*a9+j]*b8+bF[aa*a9+j];if(e[m]===255){e[m]=al+1;ag++;}}}
+if(ag===0)break;a1+=ag;al++;}
+return e;}
+const c3=w(495,2187,aP,aZ,18);const cn=w(40320,24,cm,bD,10);function bG(c4){const e=new Int32Array(40320*10);for(let a=0;a<40320;a++)for(let c=0;c<10;c++)e[a*10+c]=c4[a*18+T[c]];return e;}
+const bH=bG(cl);const co=w(40320,24,bH,bD,10);const aq=ay.map((dp)=>dp.slice(16,28));const ah=[];for(const c5 of[1,-1])for(const dq of[0,1])for(const c6 of[1,-1])for(const c7 of[1,-1])
+ah.push((q)=>(dq?[c6*q[2],c5*q[1],c7*q[0]]:[c6*q[0],c5*q[1],c7*q[2]]));const bq=ah.map((c1)=>ah.findIndex((bp)=>[[1,0,0],[0,1,0],[0,0,1]].every((aS)=>bp(c1(aS)).join()===aS.join())));function az(o,F,br){const aa=new Array(54);for(let c=0;c<54;c++)aa[F[c]]=v[br[v.indexOf(o[c])]];return aa.join('');}
+const aA=ah.map((c1)=>ab(c1));const aB=ah.map((c1)=>z.map((p)=>M(c1(p))));const ba=ah.map((c1,o)=>{const F=aA[o],c8=aB[o];const bI=[],ai=[],aT=[],R=[];for(let a=0;a<12;a++){const r=F[g[a][0]];const m=g.findIndex((aS)=>aS[0]===r||aS[1]===r);bI.push(m);ai.push(g[m][0]===r?0:1);const cC=v[c8[v.indexOf(i[a][0])]],b6=v[c8[v.indexOf(i[a][1])]];const a6=i.findIndex((p)=>(p[0]===cC&&p[1]===b6)||(p[0]===b6&&p[1]===cC));aT.push(a6);R.push(i[a6][0]===cC?0:1);}
+return{bI,ai,aT,R};});function a2(d,o){const e=ba[o],P=new Int8Array(40);for(let a=0;a<12;a++){const m=e.bI[a],bA=d[16+a];P[16+m]=e.aT[bA];P[28+m]=d[28+a]^e.ai[a]^e.R[bA];}
+return P;}
+const am=new Array(495);for(let r=0;r<12;r++)for(let aa=r+1;aa<12;aa++)for(let d=aa+1;d<12;d++)for(let al=d+1;al<12;al++){const aS=new Int8Array(40);let dr=0,c=8;for(let a=0;a<12;a++)aS[16+a]=a===r||a===aa||a===d||a===al?c++:dr++;am[y(aS)]=[r,aa,d,al];}
+function bs(cp){const ar=cp&2047,as=cp>>11,aS=new Int8Array(40),dx=am[as];let dr=0,c=8,cq=0;for(let a=0;a<12;a++)aS[16+a]=dx.includes(a)?c++:dr++;for(let a=10;a>=0;a--){aS[28+a]=(ar>>(10-a))&1;cq^=aS[28+a];}
+aS[39]=cq;return aS;}
+const bJ=495*2048;const x=new Int32Array(bJ).fill(-1);const av=[],ad=[];for(let ap=0;ap<bJ;ap++){if(x[ap]!==-1)continue;const d=av.length,c9=bs(ap);av.push(ap);let bK=0;for(let o=0;o<16;o++){const P=a2(c9,o),ck=y(P)*2048+Q(P);if(ck===ap)bK|=1<<o;if(x[ck]===-1)x[ck]=(d<<4)|bq[o];}
+ad.push(bK);}
+const aC=av.length;{const da=w(495,2048,aP,a0,18);for(let a=0;a<bJ;a++)x[a]|=da[a]<<24;}
+const an=new Int32Array(16*2187);for(let e=0;e<2187;e++){const d=new Int8Array(40);let by=e,cr=0;for(let a=0;a<8;a++)d[a]=a;for(let a=0;a<12;a++)d[16+a]=a;for(let a=6;a>=0;a--){d[8+a]=by%3;cr+=by%3;by=(by/3)|0;}
+d[15]=(3-(cr%3))%3;const au=H(d);for(let o=0;o<16;o++)an[o*2187+e]=C(h(az(au,aA[o],aB[o])));}
+const aj=8;const L=new Uint8Array(aC*2187).fill(255);{const bb=new Int32Array(aC*18);for(let d=0;d<aC;d++){const ap=av[d],ar=ap&2047,as=ap>>11;for(let j=0;j<18;j++)bb[d*18+j]=x[aP[as*18+j]*2048+a0[ar*18+j]]&0xffffff;}
+const bc=new Uint16Array(16*2187*18);for(let o=0;o<16;o++)for(let e=0;e<2187;e++)for(let j=0;j<18;j++)bc[(o*2187+e)*18+j]=an[o*2187+aZ[e*18+j]];const bh=[];for(let d=0;d<aC;d++)if(ad[d]!==1)bh.push(d);L[0]=0;let cD=new Int32Array(1);for(let al=0;al<aj;al++){if(al<7){const bt=[];for(let a6=0;a6<cD.length;a6++){const a=cD[a6],d=(a/2187)|0,A=a-d*2187,bL=d*18;for(let j=0;j<18;j++){const X=bb[bL+j],m=(X>>4)*2187+bc[((X&15)*2187+A)*18+j];if(L[m]===255){L[m]=al+1;bt.push(m);}}}
+for(let a6=0,p=bt.length;a6<p;a6++){const d=(bt[a6]/2187)|0,b=ad[d];if(b===1)continue;const A=bt[a6]-d*2187;for(let o=1;o<16;o++)if(b&(1<<o)){const m=d*2187+an[o*2187+A];if(L[m]===255){L[m]=al+1;bt.push(m);}}}
+cD=Int32Array.from(bt);continue;}
+for(let d=0;d<aC;d++){const W=d*2187,bL=d*18;for(let A=0;A<2187;A++){if(L[W+A]!==al)continue;for(let j=0;j<18;j++){const X=bb[bL+j];const m=(X>>4)*2187+bc[((X&15)*2187+A)*18+j];if(L[m]===255)L[m]=al+1;}}}
+for(const d of bh){const b=ad[d],W=d*2187;for(let A=0;A<2187;A++){if(L[W+A]!==al+1)continue;for(let o=1;o<16;o++)if(b&(1<<o)){const m=W+an[o*2187+A];if(L[m]===255)L[m]=al+1;}}}}
+for(let a=0;a<L.length;a++)if(L[a]===255)L[a]=aj+1;}
+const Y=aj+1;const aD=Array.from({length:18},(_,j)=>V[(j/3)|0]*3+(j%3));const bM=aD.map((j)=>aD[j]);let U=0,bN=0,D=false;let k=0,ao=null;let S=new Int32Array(40);let bi=null;const bd=new Int8Array(12),cs=new Int8Array(12);function ds(A,ar,as){const X=x[as*2048+ar];return L[((X>>4)&0xfffff)*2187+an[(X&15)*2187+A]];}
+const bu=new Int32Array(18),aJ=new Int32Array(18),aU=new Int32Array(18),b9=new Int32Array(18),ca=new Int32Array(18),cb=new Int32Array(18);const cE=new Int32Array(18),cF=new Int32Array(18),cG=new Int32Array(18),cH=new Int32Array(18),cI=new Int32Array(18),cJ=new Int32Array(18);function bO(b,c,aK){const Z=aK-c,aE=k-2-c,I=b.cK[c];const cL=b.A[c]*18,cM=b.ar[c]*18,cN=b.as[c]*18;let p=0;for(let j=0;j<18;j++){const au=aN[j];if(au===I||au===I-3){j+=2;continue;}
+const bP=aZ[cL+j],bQ=aP[cN+j];if(c3[bQ*2187+bP]>=Z)continue;const ct=a0[cM+j],X=x[bQ*2048+ct];if(X>>>24>=Z)continue;bu[p]=j;b9[p]=bP;ca[p]=ct;cb[p]=bQ;aJ[p]=((X>>4)&0xfffff)*2187+an[(X&15)*2187+bP];p++;}
+for(let a=0;a<p;a++)aU[a]=L[aJ[a]];let d=0;for(let a=0;a<p;a++)if(aU[a]<Z){bu[d]=bu[a];b9[d]=b9[a];ca[d]=ca[a];cb[d]=cb[a];d++;}
+p=d;const cO=b.bR[c]*18,cP=b.a3[c]*18,cQ=b.bS[c]*18,cR=b.bT[c]*18,cS=b.bU[c]*18,cT=b.bV[c]*18;for(let a=0;a<p;a++){const bE=aD[bu[a]],bF=bM[bu[a]];cE[a]=aZ[cO+bE];cG[a]=aP[cQ+bE];cF[a]=a0[cP+bE];cH[a]=aZ[cR+bF];cJ[a]=aP[cT+bF];cI[a]=a0[cS+bF];}
+if(aE<Y){d=0;for(let a=0;a<p;a++){const cU=x[cG[a]*2048+cF[a]];if(cU>>>24>aE)continue;aU[d]=a;aJ[d]=((cU>>4)&0xfffff)*2187+an[(cU&15)*2187+cE[a]];d++;}
+for(let m=0;m<d;m++)aJ[m]=L[aJ[m]];let a8=0;for(let m=0;m<d;m++){if(aJ[m]>aE)continue;const a=aU[m],cV=x[cJ[a]*2048+cI[a]];if(cV>>>24>aE)continue;aU[a8]=a;aJ[a8]=((cV>>4)&0xfffff)*2187+an[(cV&15)*2187+cH[a]];a8++;}
+for(let m=0;m<a8;m++)aJ[m]=L[aJ[m]];d=0;for(let m=0;m<a8;m++)if(aJ[m]<=aE)aU[d++]=aU[m];}else{for(let a=0;a<p;a++)aU[a]=a;d=p;}
+const W=c*18;for(let m=0;m<d;m++){const a=aU[m],P=W+m;b.db[P]=bu[a];b.dc[P]=b9[a];b.dd[P]=ca[a];b.X[P]=cb[a];b.cu[P]=cE[a];b.cv[P]=cF[a];b.cw[P]=cG[a];b.cx[P]=cH[a];b.cy[P]=cI[a];b.cz[P]=cJ[a];}
+b.cW[c]=d;b.de[c]=0;}
+function bW(b,aK){const dt=b.A,du=b.ar,dv=b.as,cX=b.aV,df=b.cK,cY=b.cW,dg=b.de;let c=b.c;while(c>=0){if(++U>bN){D=true;b.c=c;return true;}
+if(c===aK){const j=c>0?S[c-1]:-1,au=(j/3)|0;if(c===0||(j%3!==1&&au!==0&&au!==3)){if(aL(cX[c],c,df[c])){b.c=c;return true;}}
+c--;continue;}
+if(cY[c]<0)bO(b,c,aK);if(dg[c]>=cY[c]){c--;continue;}
+const P=c*18+dg[c]++,j=b.db[P];S[c]=j;dt[c+1]=b.dc[P];du[c+1]=b.dd[P];dv[c+1]=b.X[P];b.bR[c+1]=b.cu[P];b.a3[c+1]=b.cv[P];b.bS[c+1]=b.cw[P];b.bT[c+1]=b.cx[P];b.bU[c+1]=b.cy[P];b.bV[c+1]=b.cz[P];cX[c+1]=cl[cX[c]*18+j];df[c+1]=aN[j];cY[c+1]=-1;c++;}
+b.c=-1;return false;}
+function aL(aV,J,I){let aw=k-1-J;if(aw>13)aw=13;if(aw<0)return false;for(let a=0;a<12;a++)bd[a]=bi[a];for(let al=0;al<J;al++){const bA=aq[S[al]];for(let a=0;a<12;a++)cs[a]=bd[bA[a]];for(let a=0;a<12;a++)bd[a]=cs[a];}
+const aS=u(bd,0,8),o=u(bd,8,4);let bp=co[aV*24+o];const bX=cn[aS*24+o];if(bX>bp)bp=bX;for(let cc=bp;cc<=aw;cc++){if(a4(aV,aS,o,cc,I,J)){if(D)return true;k=J+cc;ao=Array.from(S.subarray(0,k));return false;}
+if(D)return true;}
+return false;}
+function a4(aV,aS,o,Z,I,J){if(++U>bN){D=true;return true;}
+if(Z===0)return true;for(let c=0;c<10;c++){const j=T[c],au=(j/3)|0;if(au===I||au===I-3)continue;const cA=bH[aV*10+c],dh=cm[aS*10+c],cZ=bD[o*10+c];let bp=co[cA*24+cZ];const bX=cn[dh*24+cZ];if(bX>bp)bp=bX;if(bp>Z-1)continue;S[J]=j;if(a4(cA,dh,cZ,Z-1,au,J+1))return true;}
+return false;}
+const di=[-1];function cd(t){const K=[],by=h(t);for(const aF of di){let o=aF<0?t:H(ci(ay[aF],by));for(let ap=0;ap<3;ap++){const d=h(o);K.push({aF,ap,cB:false,d},{aF,ap,cB:true,d:bm(d)});o=s(o);}}
+return K;}
+const bv=(j)=>j-(j%3)+(2-(j%3));function bY(q,G){let ak=q.cB?G.slice().reverse().map(bv):G.slice();for(let e=0;e<q.ap;e++)ak=ak.map((j)=>V.indexOf((j/3)|0)*3+(j%3));if(q.aF>=0)ak.push(q.aF);return be(ak);}
+function be(ak){const K=[];for(const j of ak){const au=(j/3)|0,a6=(j%3)+1;let aW=K.length-1;if(aW>=0&&((K[aW]/3)|0)!==au&&((K[aW]/3)|0)%3===au%3)aW--;if(aW>=0&&((K[aW]/3)|0)===au){const ap=(((K[aW]%3)+1+a6)%4);if(ap===0)K.splice(aW,1);else K[aW]=au*3+ap-1;}else K.push(j);}
+return K;}
+function bw(t){const c0=cd(t).map((q)=>{const a3=s(H(q.d)),r=h(a3),aa=h(s(a3));return{...q,ce:q.aF<0?0:1,A:C(q.d),ar:Q(q.d),as:y(q.d),aV:aM(q.d),bd:q.d.slice(16,28),bR:C(r),a3:Q(r),bS:y(r),bT:C(aa),bU:Q(aa),bV:y(aa)};});const bx=()=>new Int32Array(32),b5=()=>new Int32Array(32*18);const b={c:-1,A:bx(),ar:bx(),as:bx(),aV:bx(),cW:bx(),de:bx(),cK:bx(),bR:bx(),a3:bx(),bS:bx(),bT:bx(),bU:bx(),bV:bx(),db:b5(),dc:b5(),dd:b5(),X:b5(),cu:b5(),cv:b5(),cw:b5(),cx:b5(),cy:b5(),cz:b5()};return{t,c0,aK:0,cf:0,k:23,ae:null,aG:false,at:0,b,bf:false,S:new Int32Array(40)};}
+function bZ(e,b0){if(e.aG)return;U=0;bN=b0;D=false;S=e.S;for(;e.aK<e.k;e.aK++,e.cf=0){for(;e.cf<e.c0.length;e.cf++){const q=e.c0[e.cf],b=e.b;k=e.k-q.ce;if(e.aK>=k||ds(q.A,q.ar,q.as)>e.aK)continue;bi=q.bd;if(!e.bf){b.c=0;b.A[0]=q.A;b.ar[0]=q.ar;b.as[0]=q.as;b.aV[0]=q.aV;b.cW[0]=-1;b.cK[0]=-1;b.bR[0]=q.bR;b.a3[0]=q.a3;b.bS[0]=q.bS;b.bT[0]=q.bT;b.bU[0]=q.bU;b.bV[0]=q.bV;e.bf=true;}
+const b1=k;const b2=bW(b,e.aK);if(k<b1){const ak=bY(q,ao);if(ak.length<e.k&&N(e.t,ak)===n){e.ae=ak;e.k=ak.length;}}
+if(b2){e.at+=U;return;}
+e.bf=false;if(e.k<=bk){e.aG=true;e.at+=U;return;}}}
+e.aG=true;e.at+=U;}
+const dj=(ak)=>ak.map((j)=>v[(j/3)|0]+['','2',"'"][j%3]).join(' ');const b3=readdirSync(c2).sort();const af=b3.map((dw)=>bw(readFileSync(join(c2,dw,'cube.txt'),'utf8').trim()));const p=Math.max(1,af.length);const bj=Math.floor((B*aI)/p);for(const e of af)bZ(e,bj);let b4=B-bj*p;const aX=Math.floor(B/bz);while(b4>=aX){let aH=null;for(const e of af)if(!e.aG&&(aH===null||ax(e)>ax(aH)))aH=e;if(aH===null)break;bZ(aH,aX);b4-=aX;}
+for(const e of af)if(e.ae===null){e.k=40;e.aG=false;bZ(e,50_000_000);}
+af.forEach((e,a)=>{mkdirSync(join(cg,b3[a]),{recursive:true});writeFileSync(join(cg,b3[a],'solution.txt'),(e.ae?dj(e.ae):'')+'\n');});
